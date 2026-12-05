@@ -1,6 +1,7 @@
 """Tests for PureLink Matrix Simulator."""
 
 import pytest
+
 from pypurelinkmatrix.simulator.core import MatrixSimulator
 
 

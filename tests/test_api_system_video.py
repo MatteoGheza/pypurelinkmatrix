@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
 from pypurelinkmatrix.api.system import SystemAPI
 from pypurelinkmatrix.api.video import VideoAPI
 from pypurelinkmatrix.exceptions import DeviceError

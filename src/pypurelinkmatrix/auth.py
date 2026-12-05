@@ -88,7 +88,7 @@ class PureLinkAuth:
                     raise AuthenticationError("Invalid username or password")
 
         except aiohttp.ClientError as e:
-            logger.error(f"Connection error during login: {e}")
+            logger.debug(f"Connection error during login: {e}")
             raise PureLinkConnectionError(f"Failed to connect to device at {self.host}: {e}") from e
 
     async def request(self, method: str, endpoint: str, **kwargs: Any) -> ClientResponse:
@@ -107,5 +107,5 @@ class PureLinkAuth:
         try:
             return await self.websession.request(method, url, **kwargs)
         except aiohttp.ClientError as e:
-            logger.error(f"Request error: {e}")
+            logger.debug(f"Request error: {e}")
             raise PureLinkConnectionError(f"Request to {url} failed: {e}") from e

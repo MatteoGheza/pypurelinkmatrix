@@ -6,6 +6,7 @@ import os
 
 import aiohttp
 from dotenv import load_dotenv
+
 from pypurelinkmatrix import PureLinkClient
 from pypurelinkmatrix.api import StatusUpdateManager
 

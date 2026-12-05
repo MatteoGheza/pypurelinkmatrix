@@ -335,9 +335,9 @@ class MatrixSimulator:
 
         # Block 1: Runtime
         block1 = bytearray()
-        # video_mx (4 bytes)
+        # video_mx (4 bytes): the real device encodes the input 0-based
         for val in self.video_mx:
-            block1.append(val & 0x3F)
+            block1.append((val - 1) & 0x3F)
         # video_nf (4 bytes)
         for val in self.video_nf:
             block1.append(val & 0x3F)

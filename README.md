@@ -1,15 +1,129 @@
-# PyPureLink Matrix
+# pypurelinkmatrix
 
-A modern Python library for connecting to and managing PureLink matrix switching devices.
+Asyncio Python client for PureLink HDMI matrix switchers, talking to the device's
+built-in web interface (the same HTTP endpoints its web page uses).
 
-## Features
+Tested with the **PureTools PT-MA-HD44M** (4x4 4K HDMI matrix). Other models from the same
+family probably speak the same protocol, but I have not been able to test them.
 
-- 🔐 Secure authentication with base64 encoding
-- 🔗 Simple connection management
-- ⚙️ Device API client for PureLink matrix devices
-- 📝 Full type hints and documentation
-- ✅ Input validation following device requirements
-- 🎯 Context manager support for automatic resource cleanup
+It is the library behind the [PureLink Matrix integration for Home Assistant](https://github.com/MatteoGheza/homeassistant_purelink_matrix).
+
+## What it can do
+
+- Route inputs to outputs, save and recall the 8 presets
+- Rename inputs, outputs and presets
+- Toggle HDMI and de-embedded audio per output
+- Set the EDID profile per input, copy EDIDs into the user slots
+- Read the whole device state in one request: routing, audio, EDID, names, network settings
+- Network (DHCP/static IP) and system commands (reboot, factory reset, change password)
+- A small simulator of the device, handy for development without the hardware
+
+## Installation
+
+```bash
+pip install pypurelinkmatrix
+```
+
+Python 3.9 or newer. The only runtime dependency is `aiohttp`.
+
+## Usage
+
+The client does not create its own HTTP session: pass it an `aiohttp.ClientSession`
+(in Home Assistant, the shared one).
+
+```python
+import asyncio
+
+import aiohttp
+
+from pypurelinkmatrix import PureLinkClient
+
+
+async def main() -> None:
+    async with aiohttp.ClientSession() as session:
+        client = PureLinkClient(
+            session,
+            host="192.168.1.100",  # use "host:port" if the web UI is not on port 80
+            username="admin",
+            password="admin",
+        )
+        await client.async_login()
+
+        status = await client.status.async_get_full_status()
+        print(status["video_routing"])  # {'1': 2, '2': 2, '3': 1, '4': 4}  output -> input
+        print(status["port_names"]["inputs"])
+
+        await client.video.async_switch_matrix(output_port=1, input_port=3)
+        await client.video.async_recall_preset(2)
+
+
+asyncio.run(main())
+```
+
+Ports and presets are numbered from 1, like on the device's web page. Where it makes sense,
+`0` means "all" (e.g. `async_switch_matrix(output_port=0, input_port=2)`).
+
+Every call raises a subclass of `PureLinkError` on failure:
+
+| Exception                 | When                                                   |
+|---------------------------|--------------------------------------------------------|
+| `PureLinkConnectionError` | The device can't be reached or closed the connection   |
+| `AuthenticationError`     | The device rejected the username/password              |
+| `ValidationError`         | Invalid host or credentials format (checked locally)   |
+| `DeviceError`             | A command or a status read failed                      |
+
+Invalid port or preset numbers raise `ValueError` before anything is sent.
+
+The full list of methods is in [API_REFERENCE.md](API_REFERENCE.md), and there are runnable
+scripts in [examples/](examples/).
+
+### How status reads work
+
+The device returns its state as four binary blocks (network, runtime, EDID names, custom
+names). The client remembers a CRC of each block and sends it with the next request, so the
+device only resends what changed: a status poll is usually a few hundred bytes.
+
+If a response is empty, truncated or not binary (it happens, for example right after the
+device boots or when the session expires), it is discarded, the client logs in again and
+retries once. If that fails too, `async_get_full_status()` raises `DeviceError`. It never
+returns made-up default values.
+
+The protocol notes are in [PROTOCOL_RESEARCH.md](PROTOCOL_RESEARCH.md).
+
+## Credentials
+
+The device only accepts usernames and passwords of 1 to 15 letters, digits or underscores.
+The client checks this before sending anything.
+
+The device web UI uses plain HTTP and sends the credentials base64-encoded, which is not
+encryption: keep the matrix on a trusted network.
+
+## Simulator
+
+```bash
+pip install "pypurelinkmatrix[simulator]"
+purelink-sim
+```
+
+Starts a fake matrix on port 8000 with a terminal UI showing its state. Point the client (or
+Home Assistant) at `127.0.0.1:8000`, user `admin`, password `admin`.
+
+## Development
+
+```bash
+uv sync --group dev --extra simulator
+uv run pytest
+uv run ruff check src tests examples
+uv run black --check src tests examples
+uv run mypy src/pypurelinkmatrix
+```
+
+To check the parser against a real device, `examples/dump_raw_status.py` prints the raw
+status blocks next to what the library makes of them (it only reads, it changes nothing).
+Copy `.env.example` to `.env` and fill in your device's address and credentials first.
+
+Releases are published to PyPI by GitHub Actions when a GitHub release is created. The tag
+must match the version in `pyproject.toml`.
 
 ## 🤖 AI Assistance Disclosure
 
@@ -21,210 +135,12 @@ Parts of this project were developed with the assistance of Artificial Intellige
 
 While AI assisted in speeding up the development workflow, all architectural decisions, hardware testing, protocol verification, and final code reviews were executed entirely by the author to ensure reliability and accuracy.
 
----
-
-## Installation
-
-### Using UV (recommended)
-
-```bash
-uv pip install -e .
-```
-
-### Using pip
-
-```bash
-pip install -e .
-```
-
-## Quick Start
-
-```python
-from pypurelinkmatrix import PureLinkClient
-
-# Create a client instance
-client = PureLinkClient(
-    host="192.168.1.100",
-    username="admin",
-    password="password123"
-)
-
-# Authenticate with the device
-try:
-    if client.login():
-        print("Successfully connected!")
-        # Device is now authenticated and ready for commands
-except Exception as e:
-    print(f"Authentication failed: {e}")
-
-# Always cleanup
-client.close()
-```
-
-### Using Context Manager (recommended)
-
-```python
-from pypurelinkmatrix import PureLinkClient
-
-with PureLinkClient(host="192.168.1.100") as client:
-    if client.login("admin", "password123"):
-        print("Connected to device")
-        # Your code here
-```
-
-## Credential Requirements
-
-Based on PureLink device specifications:
-
-- **Username**: 1-15 characters (letters, numbers, underscore only)
-- **Password**: 1-15 characters (letters, numbers, underscore only)
-
-## Configuration
-
-Create a `.env` file for sensitive credentials:
-
-```env
-PURELINK_HOST=192.168.1.100
-PURELINK_USERNAME=admin
-PURELINK_PASSWORD=secure_password
-```
-
-Then use in your code:
-
-```python
-import os
-from dotenv import load_dotenv
-from pypurelinkmatrix import PureLinkClient
-
-load_dotenv()
-
-client = PureLinkClient(
-    host=os.getenv("PURELINK_HOST"),
-    username=os.getenv("PURELINK_USERNAME"),
-    password=os.getenv("PURELINK_PASSWORD")
-)
-```
-
-## API Reference
-
-### PureLinkClient
-
-#### Constructor
-
-```python
-PureLinkClient(
-    host: str,
-    username: str = "",
-    password: str = "",
-    timeout: int = 30,
-    use_https: bool = False,
-    verify_ssl: bool = True
-)
-```
-
-- **host**: Device IP address or hostname
-- **username**: Username for authentication
-- **password**: Password for authentication
-- **timeout**: Request timeout in seconds (default: 30)
-- **use_https**: Use HTTPS for connection (default: False)
-- **verify_ssl**: Verify SSL certificates (default: True)
-
-#### Methods
-
-##### `login(username: Optional[str] = None, password: Optional[str] = None) -> bool`
-
-Authenticate with the PureLink device.
-
-Returns `True` if authentication succeeds.
-
-Raises:
-- `ValidationError`: Invalid credential format
-- `AuthenticationError`: Authentication failed
-- `PureLinkConnectionError`: Cannot connect to device
-
-##### `logout() -> bool`
-
-Logout from the device. Returns `True`.
-
-##### `close() -> None`
-
-Close the client session and cleanup resources.
-
-## Error Handling
-
-```python
-from pypurelinkmatrix import PureLinkClient
-from pypurelinkmatrix.exceptions import (
-    ValidationError,
-    AuthenticationError,
-    PureLinkConnectionError
-)
-
-try:
-    client = PureLinkClient(host="192.168.1.100")
-    client.login("admin", "password")
-except ValidationError as e:
-    print(f"Invalid credentials: {e}")
-except AuthenticationError as e:
-    print(f"Authentication failed: {e}")
-except PureLinkConnectionError as e:
-    print(f"Cannot connect to device: {e}")
-```
-
-## Development
-
-### Setup Development Environment
-
-```bash
-# Install development dependencies
-uv pip install -e ".[dev]"
-
-# Run tests
-pytest
-
-# Run tests with coverage
-pytest --cov=src/pypurelinkmatrix
-
-# Format code
-black src tests
-
-# Lint code
-ruff check src tests
-
-# Type checking
-mypy src/pypurelinkmatrix
-```
-
-### Project Structure
-
-```
-pypurelinkmatrix/
-├── src/pypurelinkmatrix/
-│   ├── __init__.py           # Package initialization
-│   ├── client.py             # Main connection client
-│   └── exceptions.py         # Custom exceptions
-├── tests/                    # Test suite
-├── examples/                 # Examples
-├── pyproject.toml            # Project configuration
-└── README.md                 # This file
-```
-
-## Contributing
-
-Contributions are welcome! Please ensure:
-
-1. Code passes `black` formatting
-2. Code passes `ruff` linting
-3. Code passes `mypy` type checking
-4. Tests pass with good coverage
-
 ## License
 
-GPL-3.0 License - see LICENSE file for details
+GPL-3.0-only, see [LICENSE](LICENSE).
 
-## Support
-
-For issues, questions, or contributions, please visit the [GitHub repository](https://github.com/matteogheza/pypurelinkmatrix).
+This project is not affiliated with or endorsed by PureLink. Product names are trademarks of
+their respective owners.
 
 ## Special Thanks
 Many thanks to:

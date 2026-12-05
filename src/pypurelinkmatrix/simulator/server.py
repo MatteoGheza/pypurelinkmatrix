@@ -85,9 +85,11 @@ async def handle_get_requests(endpoint: str):
                 is_known = False
                 if i < len(client_crcs):
                     # Clean the client CRC (remove whitespace/quotes if any)
-                    clean_client_crc = client_crcs[i].strip().lower()
-                    if clean_client_crc == server_crc.lower():
-                        is_known = True
+                    # Compare numerically: the device web UI sends unpadded hex
+                    try:
+                        is_known = int(client_crcs[i].strip(), 16) == int(server_crc, 16)
+                    except ValueError:
+                        is_known = False
 
                 if not is_known:
                     new_sizes[i] = block_sizes[i]

@@ -3,6 +3,7 @@ import struct
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
 from pypurelinkmatrix.api.data_structures import WebInfo
 from pypurelinkmatrix.api.status_update_manager import StatusUpdateManager
 

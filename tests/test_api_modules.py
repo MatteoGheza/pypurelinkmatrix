@@ -2,16 +2,19 @@
 
 # mypy: disable-error-code="method-assign"
 
+import struct
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
+
 from pypurelinkmatrix.api.audio import AudioAPI
 from pypurelinkmatrix.api.edid import EDIDAPI
 from pypurelinkmatrix.api.network import NetworkAPI
 from pypurelinkmatrix.api.status import StatusAPI
 from pypurelinkmatrix.api.system import SystemAPI
 from pypurelinkmatrix.api.video import VideoAPI
-from pypurelinkmatrix.exceptions import DeviceError
+from pypurelinkmatrix.exceptions import DeviceError, PureLinkConnectionError
 
 
 @pytest.fixture
@@ -224,7 +227,9 @@ class TestNetworkAPI:
     async def test_invalid_ip_type(self, mock_auth):
         api = NetworkAPI(mock_auth)
         with pytest.raises(ValueError, match="IP address must be a non-empty string"):
-            await api.async_configure_static_ip(None, "255.255.255.0", "192.168.1.1")
+            await api.async_configure_static_ip(
+                None, "255.255.255.0", "192.168.1.1"  # type: ignore[arg-type]
+            )
         with pytest.raises(ValueError, match="IP address must be a non-empty string"):
             await api.async_configure_static_ip("", "255.255.255.0", "192.168.1.1")
 
@@ -367,7 +372,7 @@ class TestEDIDAPI:
             api._validate_name("")
         # Not string
         with pytest.raises(ValueError, match="non-empty string"):
-            api._validate_name(None)
+            api._validate_name(None)  # type: ignore[arg-type]
         # Too long
         with pytest.raises(ValueError, match="15 characters or less"):
             api._validate_name("a" * 16)
@@ -457,8 +462,23 @@ class TestStatusAPI:
     async def test_status_api_binary_response_too_short(self, mock_auth):
         """Test binary response too short."""
         api = StatusAPI(mock_auth)
-        api._parse_binary_response(b"\x00" * 15)
+        with pytest.raises(ValueError):
+            api._parse_binary_response(b"\x00" * 15)
         assert api.data_size[0] == 0
+
+    async def test_status_api_binary_response_truncated_keeps_cache(self, mock_auth):
+        """A truncated / non-binary payload must not overwrite cached blocks."""
+        api = StatusAPI(mock_auth)
+        api.data_blocks[3] = b"cached"
+        api.data_crc[3] = "abcd"
+        with pytest.raises(ValueError):
+            # Header announces 256 bytes for block 3, but only 10 follow.
+            api._parse_binary_response(bytes(13) + b"\x01\x00\x00" + bytes(10))
+        with pytest.raises(ValueError):
+            # An HTML login page instead of binary data.
+            api._parse_binary_response(b"<!DOCTYPE html><html>login</html>")
+        assert api.data_blocks[3] == b"cached"
+        assert api.data_crc[3] == "abcd"
 
     async def test_status_api_get_video_routing_empty_response(self, mock_auth):
         """Test video routing with empty response."""
@@ -501,23 +521,63 @@ class TestStatusAPI:
     async def test_status_api_get_full_status_success(self, mock_auth):
         """Test getting full status successfully."""
         api = StatusAPI(mock_auth)
+        block1 = bytearray(20)
+        block1[0] = 1  # Output 1 -> Input 2
+        block1[4] = 1  # Output 1 HDMI audio on
+        block3 = bytearray(256)
+        block3[0:5] = b"Palco"
+        data = struct.pack("<IIII", 0, len(block1), 0, len(block3)) + bytes(block1) + bytes(block3)
 
-        # Mocking individual calls to avoid complex binary data setup
-        api.async_get_video_routing = AsyncMock(return_value={"1": 1})
-        api.async_get_audio_output_state = AsyncMock(return_value={"1": {"hdmi": True}})
-        api.async_get_edid_configuration = AsyncMock(return_value={"1": {"name": "Default1"}})
-        api.async_get_port_names = AsyncMock(return_value={"inputs": {"1": "Input1"}})
+        mock_response = create_mock_response()
+        mock_response.read.return_value = data
+        mock_auth.request.return_value.__aenter__.return_value = mock_response
 
         status = await api.async_get_full_status()
-        assert status["video_routing"] == {"1": 1}
-        assert status["audio_state"] == {"1": {"hdmi": True}}
+        assert status["video_routing"]["1"] == 2
+        assert status["audio_state"]["1"]["hdmi"] is True
+        assert status["port_names"]["inputs"]["1"] == "Palco"
+        # Single request for the whole status
+        assert mock_auth.request.call_count == 1
+
+    async def test_status_api_get_full_status_retries_then_raises(self, mock_auth):
+        """Invalid payloads trigger a re-login retry, then raise (no defaults)."""
+        api = StatusAPI(mock_auth)
+        mock_response = create_mock_response()
+        mock_response.read.return_value = b"<html>session expired</html>"
+        mock_auth.request.return_value.__aenter__.return_value = mock_response
+
+        with pytest.raises(DeviceError):
+            await api.async_get_full_status()
+        assert mock_auth.request.call_count == 2
+        assert mock_auth.is_authenticated is False
+
+    async def test_status_api_get_full_status_recovers_on_retry(self, mock_auth):
+        """A stale connection on the first try is recovered by the retry."""
+        api = StatusAPI(mock_auth)
+        block3 = bytearray(256)
+        block3[16:22] = b"Regia2"
+        good = struct.pack("<IIII", 0, 0, 0, 256) + bytes(block3)
+
+        bad_response = create_mock_response()
+        bad_response.read.side_effect = aiohttp.ServerDisconnectedError()
+        good_response = create_mock_response()
+        good_response.read.return_value = good
+        ctx_bad, ctx_good = AsyncMock(), AsyncMock()
+        ctx_bad.__aenter__.return_value = bad_response
+        ctx_good.__aenter__.return_value = good_response
+        mock_auth.request.side_effect = [ctx_bad, ctx_good]
+
+        status = await api.async_get_full_status()
+        assert status["port_names"]["inputs"]["2"] == "Regia2"
 
     async def test_status_api_get_full_status_error(self, mock_auth):
         """Test getting full status with error."""
         api = StatusAPI(mock_auth)
-        api.async_get_video_routing = AsyncMock(side_effect=Exception("error"))
+        mock_auth.request.side_effect = PureLinkConnectionError("unreachable")
         with pytest.raises(DeviceError):
             await api.async_get_full_status()
+        # Retried once with a fresh login, then gave up
+        assert mock_auth.request.call_count == 2
 
     async def test_status_api_crc32_with_data(self, mock_auth):
         """Test CRC32 with specific data to cover all branches."""
@@ -526,7 +586,8 @@ class TestStatusAPI:
         # Data not multiple of 4 to cover remaining bytes logic
         data = b"12345"
         crc = calculate_crc32(data)
-        assert len(crc) == 8
+        assert 1 <= len(crc) <= 8
+        assert crc == format(int(crc, 16), "x")  # unpadded, like the device
 
         # Test _crc32_get branches by using data that triggers them
         # (difficult to target specific bits but 0xFF should do something)
@@ -570,6 +631,9 @@ class TestStatusAPI:
         mock_auth.request.return_value.__aenter__.return_value = mock_response
 
         names = await api.async_get_port_names()
-        assert names["inputs"]["1"] == "Input_1"
-        assert names["outputs"]["1"] == "Output_1"
+        assert names["inputs"]["1"] == "In1"
+        assert names["outputs"]["1"] == "Out1"
         assert names["presets"]["1"] == "Pre1"
+        # Unnamed slots keep 1-based defaults; no stray "0" key
+        assert names["inputs"]["4"] == "Input_4"
+        assert "0" not in names["inputs"]

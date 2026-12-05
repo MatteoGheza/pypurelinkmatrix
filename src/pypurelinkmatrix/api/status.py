@@ -3,9 +3,11 @@
 import asyncio
 import logging
 import struct
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
-from ..exceptions import DeviceError
+import aiohttp
+
+from ..exceptions import DeviceError, PureLinkConnectionError, PureLinkError
 
 if TYPE_CHECKING:
     from ..auth import PureLinkAuth
@@ -108,7 +110,10 @@ def calculate_crc32(data: bytes) -> str:
             remaining_val |= 0xFF << (i * 8)
         crc = _crc32_get(crc, remaining_val & 0xFFFFFFFF)
 
-    return f"{crc:08x}"
+    # Unpadded lowercase hex, exactly like the device web UI (toString(16)).
+    # A zero-padded value would never match a CRC with a leading zero, making
+    # the device resend that block on every poll.
+    return f"{crc:x}"
 
 
 class StatusAPI:
@@ -139,6 +144,51 @@ class StatusAPI:
         crc_str = ",".join(self.data_crc)
         return f"binary{crc_str}.get"
 
+    async def _async_fetch_binary(self) -> None:
+        """Fetch the binary status from the device and update the block cache.
+
+        The cache is only updated when the response is a complete, well-formed
+        binary payload. On failure (expired session, closed keep-alive
+        connection, truncated or non-binary response) the session is
+        re-established and the request retried once with zeroed CRCs, so the
+        device sends every block again.
+
+        Raises:
+            DeviceError: If no valid binary payload could be obtained.
+            AuthenticationError: If re-login is rejected by the device.
+        """
+        last_error: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                endpoint = self._get_binary_endpoint()
+                logger.debug(f"GET request to {endpoint} with CRCs: {self.data_crc}")
+                async with await self.auth.request(
+                    "GET",
+                    endpoint,
+                    headers={"Accept": "application/octet-stream"},
+                ) as response:
+                    response.raise_for_status()
+                    content = await response.read()
+
+                self._parse_binary_response(content)
+                return
+            except (
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+                PureLinkConnectionError,
+                ValueError,
+            ) as e:
+                last_error = e
+                logger.debug(
+                    f"Binary status request failed (attempt {attempt + 1}/2): "
+                    f"{type(e).__name__}: {e}"
+                )
+                # Session may have expired: force a new login and full data.
+                self.auth.is_authenticated = False
+                self.data_crc = ["0", "0", "0", "0"]
+
+        raise DeviceError(f"Failed to read binary status: {last_error}") from last_error
+
     async def async_get_video_routing(self) -> dict[str, int]:
         """Get current video matrix routing.
 
@@ -159,25 +209,7 @@ class StatusAPI:
             # Add delay to allow device to process previous command
             await asyncio.sleep(0.5)
 
-            # Fetch with CRC values from previous query (or initial zeros)
-            endpoint = self._get_binary_endpoint()
-            logger.debug(f"GET request to {endpoint} with CRCs: {self.data_crc}")
-
-            # Request binary data
-            async with await self.auth.request(
-                "GET",
-                endpoint,
-                headers={"Accept": "application/octet-stream"},
-            ) as response:
-                response.raise_for_status()
-                content = await response.read()
-
-            # Must have data
-            if not content:
-                raise ValueError("Empty response from binary endpoint")
-
-            # Parse the binary response and update cache
-            self._parse_binary_response(content)
+            await self._async_fetch_binary()
 
             routing = self._parse_video_routing()
             logger.info(f"Retrieved video routing: {routing}")
@@ -199,40 +231,36 @@ class StatusAPI:
 
         Args:
             data: Binary response data from device
+
+        Raises:
+            ValueError: If the payload is too short or truncated. The cache is
+                left untouched in that case.
         """
         if len(data) < 16:
-            return
+            raise ValueError(f"Binary response too short ({len(data)} bytes)")
 
-        try:
-            # Parse data block sizes from current header
-            current_sizes = [0, 0, 0, 0]
-            for i in range(4):
-                offset = i * 4
-                size = (
-                    (data[offset + 3] << 24)
-                    | (data[offset + 2] << 16)
-                    | (data[offset + 1] << 8)
-                    | (data[offset] & 0xFF)
-                )
-                current_sizes[i] = size & 0xFFFFFFFF
+        current_sizes = list(struct.unpack_from("<IIII", data, 0))
+        expected = 16 + sum(current_sizes)
+        if len(data) < expected:
+            raise ValueError(
+                f"Binary response truncated or not binary: got {len(data)} bytes, "
+                f"header announces {expected} (sizes={current_sizes})"
+            )
 
-            # Extract data blocks and update cache
-            current_offset = 16
-            for i in range(4):
-                if current_sizes[i] > 0:
-                    block_data = data[current_offset : current_offset + current_sizes[i]]
-                    current_offset += current_sizes[i]
+        # Extract data blocks and update cache
+        current_offset = 16
+        for i in range(4):
+            if current_sizes[i] > 0:
+                block_data = data[current_offset : current_offset + current_sizes[i]]
+                current_offset += current_sizes[i]
 
-                    crc = calculate_crc32(block_data)
-                    self.data_crc[i] = crc
-                    self.data_size[i] = current_sizes[i]
-                    self.data_blocks[i] = block_data
-                    logger.debug(f"Updated Data block {i}: size={current_sizes[i]}, crc={crc}")
-                else:
-                    logger.debug(f"Data block {i} unchanged (size 0)")
-
-        except (IndexError, struct.error) as e:  # pragma: no cover
-            logger.debug(f"Error parsing data block sizes: {e}")
+                crc = calculate_crc32(block_data)
+                self.data_crc[i] = crc
+                self.data_size[i] = current_sizes[i]
+                self.data_blocks[i] = block_data
+                logger.debug(f"Updated Data block {i}: size={current_sizes[i]}, crc={crc}")
+            else:
+                logger.debug(f"Data block {i} unchanged (size 0)")
 
     async def async_get_audio_output_state(self) -> dict[str, dict[str, bool]]:
         """Get current audio output state for all outputs.
@@ -256,14 +284,7 @@ class StatusAPI:
             >>> print(audio_state['1'])  # {'hdmi': True, 'de_embed': False}
         """
         try:
-            endpoint = self._get_binary_endpoint()
-            logger.debug(f"GET request to {endpoint}")
-
-            async with await self.auth.request("GET", endpoint) as response:
-                response.raise_for_status()
-                content = await response.read()
-
-            self._parse_binary_response(content)
+            await self._async_fetch_binary()
             audio_state = self._parse_audio_state()
             logger.info(f"Retrieved audio output state: {audio_state}")
             return audio_state
@@ -298,14 +319,7 @@ class StatusAPI:
             >>> print(edid_config['1'])  # {'type': 0, 'index': 1, 'name': 'Default1'}
         """
         try:
-            endpoint = self._get_binary_endpoint()
-            logger.debug(f"GET request to {endpoint}")
-
-            async with await self.auth.request("GET", endpoint) as response:
-                response.raise_for_status()
-                content = await response.read()
-
-            self._parse_binary_response(content)
+            await self._async_fetch_binary()
             edid_config = self._parse_edid_configuration()
             logger.info(f"Retrieved EDID configuration: {edid_config}")
             return edid_config
@@ -358,14 +372,7 @@ class StatusAPI:
             >>> print(names['inputs']['1'])  # 'Camera_Main'
         """
         try:
-            endpoint = self._get_binary_endpoint()
-            logger.debug(f"GET request to {endpoint}")
-
-            async with await self.auth.request("GET", endpoint) as response:
-                response.raise_for_status()
-                content = await response.read()
-
-            self._parse_binary_response(content)
+            await self._async_fetch_binary()
             port_names = self._parse_port_names()
             logger.info(f"Retrieved port names: {port_names}")
             return port_names
@@ -388,7 +395,9 @@ class StatusAPI:
         Returns all available status information from the device in one query.
 
         Returns:
-            dictionary with complete device status
+            dictionary with keys ``video_routing``, ``audio_state``,
+            ``edid_config``, ``port_names`` and ``network`` (DHCP flag, IP,
+            netmask, gateway, DNS and MAC address)
 
         Raises:
             DeviceError: If query fails
@@ -398,16 +407,22 @@ class StatusAPI:
             >>> print(status.keys())
         """
         try:
+            # One request for everything; never mix in default values, so a
+            # failed poll raises instead of reporting fake routing/names.
+            await self._async_fetch_binary()
             full_status = {
-                "video_routing": await self.async_get_video_routing(),
-                "audio_state": await self.async_get_audio_output_state(),
-                "edid_config": await self.async_get_edid_configuration(),
-                "port_names": await self.async_get_port_names(),
+                "video_routing": self._parse_video_routing(),
+                "audio_state": self._parse_audio_state(),
+                "edid_config": self._parse_edid_configuration(),
+                "port_names": self._parse_port_names(),
+                "network": self._parse_network_info(),
             }
 
-            logger.info("Retrieved complete device status")
+            logger.debug(f"Retrieved complete device status: {full_status}")
             return full_status
 
+        except PureLinkError:
+            raise
         except Exception as e:
             logger.error(f"Failed to get full status: {e}")
             raise DeviceError(f"Failed to query device status: {e}") from e
@@ -519,8 +534,36 @@ class StatusAPI:
 
         return edid_config
 
+    def _parse_network_info(self) -> dict[str, Any]:
+        """Parse network settings from cached data block 0.
+
+        Layout (same as the device web UI): DHCP flag, then IP, netmask,
+        gateway and DNS as 4 bytes each, then the 6-byte MAC address.
+        Returns an empty dict if the block is not available.
+        """
+        block = self.data_blocks[0]
+        if len(block) < 23:
+            return {}
+
+        def _ip(offset: int) -> str:
+            return ".".join(str(b) for b in block[offset : offset + 4])
+
+        return {
+            "dhcp": bool(block[0]),
+            "ip": _ip(1),
+            "netmask": _ip(5),
+            "gateway": _ip(9),
+            "dns": _ip(13),
+            "mac": ":".join(f"{b:02X}" for b in block[17:23]),
+        }
+
     def _parse_port_names(self) -> dict[str, dict[str, str]]:
-        """Parse binary custom port names from cached data block 3."""
+        """Parse binary custom port names from cached data block 3.
+
+        Block 3 holds 16 slots of 16 bytes, matching the ``#name<slot>``
+        command: slots 0-3 are inputs 1-4, 4-7 outputs 1-4, 8-15 presets 1-8
+        (verified against captures of a real PT-MA-HD44M).
+        """
         port_names = {
             "inputs": {str(i): f"Input_{i}" for i in range(1, 5)},
             "outputs": {str(i): f"Output_{i}" for i in range(1, 5)},
@@ -538,14 +581,14 @@ class StatusAPI:
                 name_bytes = block_3_data[name_offset : name_offset + 16]
                 name_str = name_bytes.split(b"\x00")[0].decode("utf-8", errors="ignore").strip()
                 if name_str:
-                    port_names["inputs"][str(i)] = name_str
+                    port_names["inputs"][str(i + 1)] = name_str
 
             for i in range(4):
                 name_offset = (4 + i) * 16
                 name_bytes = block_3_data[name_offset : name_offset + 16]
                 name_str = name_bytes.split(b"\x00")[0].decode("utf-8", errors="ignore").strip()
                 if name_str:
-                    port_names["outputs"][str(i)] = name_str
+                    port_names["outputs"][str(i + 1)] = name_str
 
             for i in range(8):
                 name_offset = 128 + (i * 16)

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
+
 from pypurelinkmatrix import PureLinkClient
 from pypurelinkmatrix.exceptions import (
     AuthenticationError,

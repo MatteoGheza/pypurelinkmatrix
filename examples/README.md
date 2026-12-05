@@ -12,6 +12,8 @@ Available examples:
 - [example_workflow.py](./example_workflow.py)     Conference room setup
 - [example_status_update.py](./example_status_update.py) Real-time monitoring
 - [advanced_monitoring.py](./advanced_monitoring.py)   Advanced status monitoring
+- [dump_raw_status.py](./dump_raw_status.py)     Raw status blocks vs. parsed values (read-only, for debugging)
 
-Each example is self-contained and can be run independently.
+Each example is self-contained and can be run independently. They read the device address
+and credentials from a `.env` file (see `.env.example`) and need `python-dotenv`.
 See the docstring at the top of each file for details.

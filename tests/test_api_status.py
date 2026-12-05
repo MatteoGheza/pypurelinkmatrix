@@ -3,6 +3,7 @@ import struct
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
 from pypurelinkmatrix.api.status import StatusAPI
 from pypurelinkmatrix.api.status_update_manager import StatusUpdateManager
 
@@ -101,14 +102,10 @@ async def test_status_api_edid_config(mock_auth):
 async def test_status_api_port_names(mock_auth):
     api = StatusAPI(mock_auth)
 
-    # Block 3 contains names (512 bytes?)
-    # Based on _parse_port_names:
-    #  4 inputs (16 bytes each),
-    #  4 outputs (16 bytes each),
-    #  8 presets (16 bytes each)
+    # Block 3: 16 slots of 16 bytes -> inputs 1-4, outputs 1-4, presets 1-8
     block3 = bytearray(256)
-    block3[0:5] = b"Input1\x00"
-    block3[16:13] = b"Input2\x00"  # Simple test
+    block3[0:6] = b"Input1"
+    block3[16:22] = b"Input2"
 
     blocks = [b"", b"", b"", bytes(block3)]
     payload = create_binary_payload(blocks)
@@ -116,7 +113,8 @@ async def test_status_api_port_names(mock_auth):
     mock_auth.request.return_value = create_mock_response(payload)
 
     port_names = await api.async_get_port_names()
-    assert port_names["inputs"]["1"] == "Input2"
+    assert port_names["inputs"]["1"] == "Input1"
+    assert port_names["inputs"]["2"] == "Input2"
 
 
 # --- Tests for StatusUpdateManager ---
@@ -155,3 +153,70 @@ async def test_status_update_manager_loop_control(mock_auth):
 
         assert mock_fetch.called
         assert not manager.is_running()
+
+
+@pytest.mark.asyncio
+async def test_status_api_port_names_real_device_layout(mock_auth):
+    """Block 3 layout as captured from a real PT-MA-HD44M (#name3 -> slot 3)."""
+    api = StatusAPI(mock_auth)
+    slots = [
+        "Regia",
+        "Palco",
+        "Input3",
+        "Decoder",
+        "ProiettCentrale",
+        "ProiettLaterale",
+        "TV",
+        "Palco",
+        "RegiaAll",
+        "PalcoAll",
+        "DecoderAll",
+        "Preset4",
+        "Preset5",
+        "Preset6",
+        "Preset7",
+        "Preset8",
+    ]
+    block3 = b"".join(s.encode().ljust(16, b"\x00") for s in slots)
+    payload = create_binary_payload([b"", b"", b"", block3])
+    mock_auth.request.return_value = create_mock_response(payload)
+
+    names = await api.async_get_port_names()
+    assert names["inputs"] == {"1": "Regia", "2": "Palco", "3": "Input3", "4": "Decoder"}
+    assert names["outputs"] == {
+        "1": "ProiettCentrale",
+        "2": "ProiettLaterale",
+        "3": "TV",
+        "4": "Palco",
+    }
+    assert names["presets"]["1"] == "RegiaAll"
+    assert names["presets"]["3"] == "DecoderAll"
+    assert names["presets"]["8"] == "Preset8"
+
+
+def test_crc32_matches_device_format():
+    """CRCs are unpadded lowercase hex, as the device web UI sends them."""
+    from pypurelinkmatrix.api.status import calculate_crc32
+
+    for n in range(64):
+        crc = calculate_crc32(bytes([n]) * 7)
+        assert crc == format(int(crc, 16), "x")
+
+
+def test_parse_network_info():
+    """Block 0 holds DHCP flag, IP, netmask, gateway, DNS and MAC."""
+    api = StatusAPI(MagicMock())
+    assert api._parse_network_info() == {}
+
+    api.data_blocks[0] = bytes(
+        [1, 192, 168, 1, 50, 255, 255, 255, 0, 192, 168, 1, 1, 8, 8, 8, 8]
+        + [0x46, 0x58, 0x4E, 0x0A, 0x0B, 0x0C]
+    ) + bytes(298)
+    assert api._parse_network_info() == {
+        "dhcp": True,
+        "ip": "192.168.1.50",
+        "netmask": "255.255.255.0",
+        "gateway": "192.168.1.1",
+        "dns": "8.8.8.8",
+        "mac": "46:58:4E:0A:0B:0C",
+    }
